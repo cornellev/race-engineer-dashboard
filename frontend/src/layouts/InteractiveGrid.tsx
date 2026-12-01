@@ -25,6 +25,7 @@ import {
   isValidGpsCoordinate,
   metersToMiles,
   roundTo,
+  MAX_TELEMETRY_GAP_US,
 } from "../utils/telemetry";
 
 const HISTORY_LIMIT = 1200;
@@ -39,6 +40,8 @@ type RunAverageState = {
 type RunSummaryState = {
   distanceMeters: number;
   energyKilowattHours: number;
+  hasDistanceData: boolean;
+  hasEnergyData: boolean;
   lastGpsLatitude: number | null;
   lastGpsLongitude: number | null;
   lastPowerKilowatts: number | null;
@@ -55,9 +58,11 @@ type RunSessionState = RunAverageState &
 export default function InteractiveGrid({
   data,
   mode = "live",
+  telemetryAvailable = true,
 }: {
   data: SocketData[];
   mode?: "live" | "replay";
+  telemetryAvailable?: boolean;
 }) {
   const [isChartPaused, setIsChartPaused] = useState(false);
   const [pausedHistory, setPausedHistory] = useState<SocketData[]>([]);
@@ -69,21 +74,9 @@ export default function InteractiveGrid({
 
   const latest = history[history.length - 1] ?? null;
   const latestTimestamp = latest?.global_ts ?? null;
-  const latestSpeed = (latest?.filtered.speed ?? 0) * 2.23694;
-  const latestPowerKw = latest ? calculatePowerKilowatts(latest) : 0;
+  const latestSpeed = (latest?.filtered.speed ?? Number.NaN) * 2.23694;
+  const latestPowerKw = latest ? calculatePowerKilowatts(latest) : Number.NaN;
   const instantEfficiency = latest ? calculateEfficiency(latest) : null;
-
-  const [warn, setWarn] = useState<{
-    value: boolean;
-    message: string;
-    timerId: number | null;
-  }>({
-    value: false,
-    message: "",
-    timerId: null,
-  });
-
-  const [disabled, setDisabled] = useState<number | null>(null);
 
   const [runSession, setRunSession] = useState<RunSessionState>({
     startTimestamp: null,
@@ -93,6 +86,8 @@ export default function InteractiveGrid({
     lastProcessedTimestamp: null,
     distanceMeters: 0,
     energyKilowattHours: 0,
+    hasDistanceData: false,
+    hasEnergyData: false,
     lastGpsLatitude: null,
     lastGpsLongitude: null,
     lastPowerKilowatts: null,
@@ -100,9 +95,14 @@ export default function InteractiveGrid({
     lapTimes: [],
   });
 
-  const runTimerTimestamp = runSession.isRunning
-    ? latestTimestamp
-    : runSession.lastProcessedTimestamp;
+  const sourceClockReset =
+    latestTimestamp !== null &&
+    runSession.lastProcessedTimestamp !== null &&
+    latestTimestamp < runSession.lastProcessedTimestamp;
+  const runTimerTimestamp =
+    runSession.isRunning && !sourceClockReset
+      ? latestTimestamp
+      : runSession.lastProcessedTimestamp;
   const lapTimerTimestamp = runSession.isRunning
     ? (runSession.lastProcessedTimestamp ?? latestTimestamp)
     : (runSession.lastProcessedTimestamp ??
@@ -116,6 +116,8 @@ export default function InteractiveGrid({
 
   const runDistanceMiles = metersToMiles(runSession.distanceMeters);
   const runEfficiencyRatio =
+    runSession.hasDistanceData &&
+    runSession.hasEnergyData &&
     runSession.energyKilowattHours > 0
       ? runDistanceMiles / runSession.energyKilowattHours
       : null;
@@ -152,6 +154,13 @@ export default function InteractiveGrid({
     }
 
     const lastProcessedTimestamp = runSession.lastProcessedTimestamp;
+    if (
+      (data[data.length - 1]?.global_ts ?? lastProcessedTimestamp) <
+      lastProcessedTimestamp
+    ) {
+      setRunSession((previous) => ({ ...previous, isRunning: false }));
+      return;
+    }
     const incomingSamples = data.filter(
       (sample) => sample.global_ts > lastProcessedTimestamp,
     );
@@ -179,6 +188,8 @@ export default function InteractiveGrid({
       let lastProcessedTimestamp = previous.lastProcessedTimestamp;
       let distanceMeters = previous.distanceMeters;
       let energyKilowattHours = previous.energyKilowattHours;
+      let hasDistanceData = previous.hasDistanceData;
+      let hasEnergyData = previous.hasEnergyData;
       let lastGpsLatitude = previous.lastGpsLatitude;
       let lastGpsLongitude = previous.lastGpsLongitude;
       let lastPowerKilowatts = previous.lastPowerKilowatts;
@@ -188,23 +199,36 @@ export default function InteractiveGrid({
         const currentTimestamp = sample.global_ts;
         const currentPowerKilowatts = calculatePowerKilowatts(sample);
 
-        if (lastPowerKilowatts !== null) {
+        if (
+          lastPowerKilowatts !== null &&
+          Number.isFinite(lastPowerKilowatts) &&
+          Number.isFinite(currentPowerKilowatts) &&
+          currentTimestamp - lastProcessedTimestamp <= MAX_TELEMETRY_GAP_US
+        ) {
           energyKilowattHours += calculateEnergyKilowattHoursBetween(
             lastPowerKilowatts,
             currentPowerKilowatts,
             lastProcessedTimestamp,
             currentTimestamp,
           );
+          hasEnergyData = true;
         }
 
-        lastSpeed = Math.max(sample.filtered.speed, lastSpeed ?? 0);
+        if (Number.isFinite(sample.filtered.speed)) {
+          lastSpeed = Math.max(sample.filtered.speed, lastSpeed ?? 0);
+        }
         lastPowerKilowatts = currentPowerKilowatts;
+        if (currentTimestamp - lastProcessedTimestamp > MAX_TELEMETRY_GAP_US) {
+          lastGpsLatitude = null;
+          lastGpsLongitude = null;
+        }
 
         const currentLatitude = sample.gps.lat;
         const currentLongitude = sample.gps.long;
 
         if (isValidGpsCoordinate(currentLatitude, currentLongitude)) {
           if (lastGpsLatitude !== null && lastGpsLongitude !== null) {
+            hasDistanceData = true;
             distanceMeters += calculateLocalTangentDistanceMeters(
               lastGpsLatitude,
               lastGpsLongitude,
@@ -215,6 +239,9 @@ export default function InteractiveGrid({
 
           lastGpsLatitude = currentLatitude;
           lastGpsLongitude = currentLongitude;
+        } else {
+          lastGpsLatitude = null;
+          lastGpsLongitude = null;
         }
 
         lastProcessedTimestamp = currentTimestamp;
@@ -239,6 +266,8 @@ export default function InteractiveGrid({
         lastProcessedTimestamp,
         distanceMeters,
         energyKilowattHours,
+        hasDistanceData,
+        hasEnergyData,
         lastGpsLatitude,
         lastGpsLongitude,
         lastPowerKilowatts,
@@ -247,110 +276,40 @@ export default function InteractiveGrid({
     });
   }, [data, runSession.isRunning, runSession.lastProcessedTimestamp]);
 
-  const toggleRunTracking = async () => {
-    if (disabled) clearTimeout(disabled);
-
-    setDisabled(
-      setTimeout(() => {
-        setDisabled(null);
-      }, 4000),
-    );
-
-    if (disabled) {
-      const warnMessage = "Stop spamming the fucking button";
-      console.warn(warnMessage);
-
-      if (warn.timerId) clearTimeout(warn.timerId);
-
-      setWarn({
-        value: true,
-        message: warnMessage,
-        timerId: setTimeout(() => {
-          setWarn((prev) => {
-            return { ...prev, value: false, timerId: null };
-          });
-        }, 1000),
-      });
+  const toggleRunTracking = () => {
+    if (
+      !runSession.isRunning &&
+      (latestTimestamp === null || !telemetryAvailable)
+    )
       return;
-    }
-
-    if (latestTimestamp === null && !runSession.isRunning) {
-      console.warn("Cannot start run tracking without any telemetry data");
-
-      if (warn.timerId) clearTimeout(warn.timerId);
-
-      setWarn({
-        value: true,
-        message: "No data to record",
-        timerId: setTimeout(() => {
-          setWarn((prev) => {
-            return { ...prev, value: false, timerId: null };
-          });
-        }, 1000),
-      });
-      return;
-    }
-
-    const updateRunSession = () => {
-      setRunSession((previous) => {
-        if (previous.isRunning) {
-          return {
-            ...previous,
-            isRunning: false,
-          };
-        }
-
-        const startingAverage = instantEfficiency;
-        const startingLatitude = latest?.gps.lat ?? null;
-        const startingLongitude = latest?.gps.long ?? null;
-
-        const hasValidStartingGps =
-          startingLatitude !== null &&
-          startingLongitude !== null &&
-          isValidGpsCoordinate(startingLatitude, startingLongitude);
-
-        return {
-          startTimestamp: latestTimestamp,
-          isRunning: true,
-          average: startingAverage,
-          sampleCount: startingAverage === null ? 0 : 1,
-          lastProcessedTimestamp: latestTimestamp,
-          distanceMeters: 0,
-          energyKilowattHours: 0,
-          lastGpsLatitude: hasValidStartingGps ? startingLatitude : null,
-          lastGpsLongitude: hasValidStartingGps ? startingLongitude : null,
-          lastPowerKilowatts: latestPowerKw,
-          lastSpeed: 0,
-          lapTimes: [],
-        };
-      });
-    };
-
-    if (mode === "replay") {
-      updateRunSession();
-      return;
-    }
-
-    try {
-      const response = await fetch(
-        `http://localhost:8000/bag/${runSession.isRunning ? "stop" : "start"}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-        },
+    setRunSession((previous) => {
+      if (previous.isRunning) return { ...previous, isRunning: false };
+      const startingLatitude = latest?.gps.lat ?? Number.NaN;
+      const startingLongitude = latest?.gps.long ?? Number.NaN;
+      const hasValidStartingGps = isValidGpsCoordinate(
+        startingLatitude,
+        startingLongitude,
       );
-
-      updateRunSession();
-
-      if (!response.ok) {
-        throw new Error("Network response was not ok for ROS bag endpoint");
-      }
-
-      const result = await response.json();
-      console.log("Success:", result);
-    } catch (error) {
-      console.error("Error occurred while fetching data:", error);
-    }
+      return {
+        startTimestamp: latestTimestamp,
+        isRunning: true,
+        average: instantEfficiency,
+        sampleCount: instantEfficiency === null ? 0 : 1,
+        lastProcessedTimestamp: latestTimestamp,
+        distanceMeters: 0,
+        energyKilowattHours: 0,
+        hasDistanceData: false,
+        hasEnergyData: false,
+        lastGpsLatitude: hasValidStartingGps ? startingLatitude : null,
+        lastGpsLongitude: hasValidStartingGps ? startingLongitude : null,
+        lastPowerKilowatts: latestPowerKw,
+        lastSpeed:
+          latest && Number.isFinite(latest.filtered.speed)
+            ? latest.filtered.speed
+            : null,
+        lapTimes: [],
+      };
+    });
   };
 
   const handleLap = () => {
@@ -382,8 +341,10 @@ export default function InteractiveGrid({
               startAngle={-110}
               endAngle={110}
               value={
-                Math.max(0, Math.min(latestSpeed, SPEEDOMETER_MAX_MPH)) *
-                (100 / SPEEDOMETER_MAX_MPH)
+                Number.isFinite(latestSpeed)
+                  ? Math.max(0, Math.min(latestSpeed, SPEEDOMETER_MAX_MPH)) *
+                    (100 / SPEEDOMETER_MAX_MPH)
+                  : null
               }
               sx={{ flexWrap: "wrap" }}
             >
@@ -405,14 +366,14 @@ export default function InteractiveGrid({
             <MetricPanel
               label="Max"
               value={
-                runSession.lastSpeed
+                runSession.lastSpeed !== null
                   ? `${formatValue(runSession.lastSpeed * 2.23694, 1)} mph`
                   : "--"
               }
               helper={
                 runSession.isRunning
-                  ? "Recorder Active"
-                  : "start recording to track"
+                  ? "Run tracking active"
+                  : "start a run to track"
               }
             />
           </div>
@@ -422,8 +383,8 @@ export default function InteractiveGrid({
       <DashboardCard
         className="min-h-42.5 lg:col-span-5 lg:row-start-1 lg:min-h-100"
         title={`Run Summary${
-          mode === "live" && latest?.latency_ms
-            ? ` | Latency [${Math.round(Math.abs(latest.latency_ms))}ms]`
+          mode === "live" && latest?.latency_ms != null
+            ? ` | Latency [${Math.round(latest.latency_ms)}ms]`
             : ""
         }`}
       >
@@ -432,14 +393,14 @@ export default function InteractiveGrid({
             <MetricPanel
               label="Instant Efficiency"
               value={
-                instantEfficiency
+                instantEfficiency !== null
                   ? instantEfficiency >= 100
                     ? "MAX"
                     : `${formatEfficiency(instantEfficiency)}`
                   : "--"
               }
               helper={
-                instantEfficiency
+                instantEfficiency !== null
                   ? instantEfficiency >= 100
                     ? `${formatEfficiency(instantEfficiency)}`
                     : "speed / power"
@@ -450,50 +411,52 @@ export default function InteractiveGrid({
             <MetricPanel
               label="Average Efficiency"
               value={
-                runSession.energyKilowattHours > 0
+                runEfficiencyRatio !== null
                   ? formatEfficiency(runEfficiencyRatio)
                   : "--"
               }
               helper={
-                runSession.energyKilowattHours > 0
+                runEfficiencyRatio !== null
                   ? runSession.isRunning
                     ? "distance / energy"
                     : "distance / energy (last run)"
                   : runSession.isRunning
                     ? "waiting for distance + energy"
-                    : "start recording to track"
+                    : "start a run to track"
               }
             />
 
             <MetricPanel
               label="Distance"
               value={
-                runSession.startTimestamp
+                runSession.hasDistanceData
                   ? formatDistanceMiles(runDistanceMiles)
                   : "--"
               }
               helper={
                 runSession.startTimestamp !== null
                   ? runSession.isRunning
-                    ? "local tangent plane"
-                    : "last recorded run"
-                  : "start recording to track"
+                    ? runSession.hasDistanceData
+                      ? "measured GPS samples"
+                      : "waiting for GPS samples"
+                    : "last run"
+                  : "start a run to track"
               }
             />
 
             <MetricPanel
               label="Energy Used"
               value={
-                runSession.startTimestamp
+                runSession.hasEnergyData
                   ? formatEnergyWattHours(runSession.energyKilowattHours * 1000)
                   : "--"
               }
               helper={
                 runSession.startTimestamp !== null
                   ? runSession.isRunning
-                    ? "trapezoid estimate"
-                    : "last recorded run"
-                  : "start recording to track"
+                    ? "measured samples only"
+                    : "last run"
+                  : "start a run to track"
               }
             />
           </div>
@@ -528,16 +491,19 @@ export default function InteractiveGrid({
               {runTimerLabel}
             </strong>
 
-            <p
-              className={`wrap hidden overflow-x-scroll text-center text-sm text-white/55 opacity-0 transition-opacity duration-1000 ease-in-out [scrollbar-width:none] [-ms-overflow-style:none] sm:block lg:hidden xl:block [&::-webkit-scrollbar]:hidden ${warn.value ? "opacity-100" : "opacity-0"}`}
-            >
-              {warn.message}
+            <p className="text-sm text-white/55">
+              {sourceClockReset
+                ? "Telemetry clock reset. Start a new run."
+                : mode === "live"
+                  ? "Run statistics only. Telemetry is not saved."
+                  : "Replay statistics"}
             </p>
 
             <div className="flex items-center justify-between gap-3">
               {runSession.isRunning ? (
                 <button
                   className="rounded-full border px-3 py-1.5 text-xs font-semibold uppercase tracking-[0.18em] transition focus:outline-0"
+                  style={{ backgroundColor: "#242424" }}
                   onClick={handleLap}
                 >
                   Lap
@@ -547,7 +513,16 @@ export default function InteractiveGrid({
               <button
                 type="button"
                 className="rounded-full border px-3 py-1.5 text-xs font-semibold uppercase tracking-[0.18em] transition focus:outline-0"
+                style={{
+                  backgroundColor: "#242424",
+                  opacity:
+                    !runSession.isRunning && !telemetryAvailable ? 0.5 : 1,
+                }}
                 onClick={toggleRunTracking}
+                disabled={
+                  !runSession.isRunning &&
+                  (latestTimestamp === null || !telemetryAvailable)
+                }
               >
                 {runSession.isRunning ? "Stop" : "Start"}
               </button>
@@ -571,7 +546,7 @@ export default function InteractiveGrid({
         {history.length > 0 ? (
           <CompactChart
             accentColor="#fb923c"
-            currentValue={`${formatValue((speedHistory.reduce((accumulator, currentValue) => accumulator + currentValue) / (speedHistory.length > 0 ? speedHistory.length : 1)) * 2.23694, 1)} mph`}
+            currentValue={`${formatValue(latestSpeed, 1)} mph`}
             unit="mph"
             data={speedHistory.map((speed) => roundTo(speed * 2.23694, 1))}
             rawTimestamps={history.map((sample) => sample.global_ts)}
@@ -581,7 +556,9 @@ export default function InteractiveGrid({
             onTogglePause={isChartPaused ? handleResumeChart : handlePauseChart}
             yMax={Math.max(
               SPEEDOMETER_MAX_MPH,
-              Math.ceil(latestSpeed / 10) * 10,
+              Number.isFinite(latestSpeed)
+                ? Math.ceil(latestSpeed / 10) * 10
+                : 0,
             )}
             secondarySeries={{
               data: powerHistory,
@@ -590,7 +567,7 @@ export default function InteractiveGrid({
               accentColor: "#c41e3a99",
               yMax: Math.max(
                 4.5,
-                Math.ceil(Math.max(...powerHistory, latestPowerKw ?? 0)),
+                Math.ceil(Math.max(0, ...powerHistory.filter(Number.isFinite))),
               ),
             }}
           />
@@ -606,51 +583,34 @@ export default function InteractiveGrid({
         <div className="grid h-full grid-cols-2 gap-3 rows-auto-fr">
           <SignalTile
             label="Duty Cycle"
-            value={`${formatDuty(latest?.motor.duty_cycle ?? 0)}%`}
+            value={`${formatDuty(latest?.motor.duty_cycle ?? Number.NaN)}%`}
           >
-            <LinearProgress
-              variant="determinate"
-              value={Math.min(
-                latest?.motor.duty_cycle
-                  ? Math.abs(latest.motor.duty_cycle * 100)
-                  : 0,
-                100,
-              )}
-              sx={{
-                height: 10,
-                borderRadius: 2,
-              }}
-            />
+            {Number.isFinite(latest?.motor.duty_cycle) && (
+              <LinearProgress
+                variant="determinate"
+                value={Math.max(
+                  0,
+                  Math.min((latest?.motor.duty_cycle ?? 0) * 100, 100),
+                )}
+                sx={{ height: 10, borderRadius: 2 }}
+              />
+            )}
           </SignalTile>
 
           <SignalTile
             label="Brake"
-            value={`${Math.round(latest?.steering.brake_pressure ?? 0)} PSI`}
-          >
-            <LinearProgress
-              variant="determinate"
-              value={Math.min(
-                latest?.steering.brake_pressure
-                  ? latest.steering.brake_pressure / 6
-                  : 0,
-                100,
-              )}
-              sx={{
-                height: 10,
-                borderRadius: 2,
-              }}
-            />
-          </SignalTile>
+            value={`${formatValue(latest?.steering.brake_pressure ?? Number.NaN, 1)} bar`}
+          />
 
           <SignalTile label="Power">
             <div className="grid h-full grid-rows-2 gap-3 rows-auto-fr">
               <SignalTile
                 label="Current"
-                value={`${formatValue(latest?.power.current ?? 0, 1)} A`}
+                value={`${formatValue(latest?.power.current ?? Number.NaN, 1)} A`}
               />
               <SignalTile
                 label="Voltage"
-                value={`${formatValue(latest?.power.voltage ?? 0, 1)} V`}
+                value={`${formatValue(latest?.power.voltage ?? Number.NaN, 1)} V`}
               />
             </div>
           </SignalTile>
@@ -659,11 +619,11 @@ export default function InteractiveGrid({
             <div className="grid h-full grid-rows-2 gap-3 rows-auto-fr">
               <SignalTile
                 label="Left"
-                value={`${formatValue(latest?.rpm_back.rpm_left ?? 0, 0)}`}
+                value={`${formatValue(latest?.rpm_back.rpm_left ?? Number.NaN, 0)}`}
               />
               <SignalTile
                 label="Right"
-                value={`${formatValue(latest?.rpm_back.rpm_right ?? 0, 0)}`}
+                value={`${formatValue(latest?.rpm_back.rpm_right ?? Number.NaN, 0)}`}
               />
             </div>
           </SignalTile>

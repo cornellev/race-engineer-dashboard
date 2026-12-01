@@ -110,7 +110,9 @@ const MapComponent = ({
           className="h-full w-full object-cover opacity-80"
         />
         <div className="absolute bottom-4 left-4 rounded-full bg-black/60 px-3 py-1 text-sm text-white">
-          {position.lat.toFixed(5)}, {position.lng.toFixed(5)}
+          {hasLivePosition
+            ? `${position.lat.toFixed(5)}, ${position.lng.toFixed(5)}`
+            : "GPS unavailable"}
         </div>
       </div>
     );
@@ -193,36 +195,43 @@ const MapComponent = ({
                 </AdvancedMarker>
               ))
             : null}
-          <AdvancedMarker
-            position={position}
-            anchorLeft="-50%"
-            anchorTop="-50%"
-          >
-            <div className="relative">
-              {/* glow */}
-              <div
-                className={`
+          {hasLivePosition && (
+            <AdvancedMarker
+              position={position}
+              anchorLeft="-50%"
+              anchorTop="-50%"
+            >
+              <div className="relative">
+                {/* glow */}
+                <div
+                  className={`
                   absolute h-6 w-6 rounded-full
                   bg-blue-400 blur-md transition-all duration-300
                   ${isPulsing ? "opacity-90 scale-105" : "opacity-40 scale-100"}
                 `}
-              />
-              {/* core dot */}
-              <div
-                className={`
+                />
+                {/* core dot */}
+                <div
+                  className={`
                   ${zoom >= 16 ? "h-3 w-3" : "h-2 w-2"} rounded-full
                   bg-blue-500 border-2 border-white
                   transition-transform duration-300
                   ${isPulsing ? "scale-105" : "scale-100"}
                 `}
-              />
-              {/* ripple effect */}
-              {isPulsing && (
-                <div className="absolute h-7 w-7 top-1/2 left-1/2 translate-x-[-50%] translate-y-[-50%] rounded-full bg-blue-400 opacity-50 animate-ping" />
-              )}
-            </div>
-          </AdvancedMarker>
+                />
+                {/* ripple effect */}
+                {isPulsing && (
+                  <div className="absolute h-7 w-7 top-1/2 left-1/2 translate-x-[-50%] translate-y-[-50%] rounded-full bg-blue-400 opacity-50 animate-ping" />
+                )}
+              </div>
+            </AdvancedMarker>
+          )}
         </Map>
+        {!hasLivePosition && (
+          <div className="absolute bottom-4 left-4 rounded-full bg-black/60 px-3 py-1 text-sm text-white">
+            GPS unavailable
+          </div>
+        )}
       </div>
     </APIProvider>
   );

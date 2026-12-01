@@ -2,13 +2,11 @@ import type { ReactNode } from "react";
 
 export default function DashboardCard({
   title,
-  currentValue = "0.0 mph",
   className = "",
   children,
 }: {
   title?: string;
   className?: string;
-  currentValue?: string;
   children: ReactNode;
 }) {
   return (
@@ -20,9 +18,6 @@ export default function DashboardCard({
           <h2 className="text-sm font-semibold uppercase tracking-[0.26em] text-white/78">
             {title}
           </h2>
-          <div className="pointer-events-none absolute right-3 top-1 z-10 rounded-full border border-white/10 bg-black/25 px-2.5 py-1 text-xs font-medium text-white/88">
-            {currentValue}
-          </div>
         </div>
       ) : null}
       {children}
