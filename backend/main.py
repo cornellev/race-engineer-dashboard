@@ -269,6 +269,27 @@ async def ask_tern(data: dict):
 
     return response
 
+class LockedStreamingResponse(StreamingResponse):
+    """Holds `lock` for the response's whole life and releases it however that ends: finished,
+    the browser gone (before the first byte or partway), or an error. Releasing from the body
+    generator's own `finally` is not enough: if sending the headers fails, the generator never
+    starts and the lock stayed held, so every later question got 409 until a restart. The body
+    is closed too, which cancels the request to Tern if the browser left mid-answer."""
+
+    def __init__(self, body, lock: asyncio.Lock, **kwargs):
+        super().__init__(body, **kwargs)
+        self._body = body
+        self._lock = lock
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                await self._body.aclose()
+            finally:
+                self._lock.release()
+
 @app.post("/tern/stream")
 async def ask_tern_stream(data: dict):
     """The Tern panel's question, streamed: Tern's progress events (thinking, tool calls) and
@@ -278,14 +299,12 @@ async def ask_tern_stream(data: dict):
     await tern_lock.acquire()
 
     async def body():
-        try:
-            async for event in tern_client.stream(data):
+        async with contextlib.aclosing(tern_client.stream(data)) as events:
+            async for event in events:
                 yield json.dumps(event) + "\n"
-        finally:
-            tern_lock.release()
 
-    return StreamingResponse(body(), media_type="application/x-ndjson",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return LockedStreamingResponse(body(), tern_lock, media_type="application/x-ndjson",
+                                   headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 @app.post("/bag/start")
 async def bag_start():
