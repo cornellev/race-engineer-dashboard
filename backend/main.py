@@ -16,6 +16,7 @@ from subscriber import DataSubscriber
 from contextlib import asynccontextmanager
 import math
 import tern as tern_client
+from run_session import RunTracker
 import httpx
 
 from rosbag_replay import parse_rosbag_to_csv_rows
@@ -57,7 +58,7 @@ def _rejoin(node: DataSubscriber, ex: SingleThreadedExecutor, topic: str):
 
 
 def ros_spin_loop(node: DataSubscriber, stop_evt: threading.Event, history: collections.deque, data_ready: threading.Event,
-                  state=None, topic: str = "spi_data"):
+                  state=None, topic: str = "spi_data", run: RunTracker | None = None):
     ex = SingleThreadedExecutor()
     ex.add_node(node)
     last_stamp = None
@@ -113,6 +114,11 @@ def ros_spin_loop(node: DataSubscriber, stop_evt: threading.Event, history: coll
 
             history.append((data, stamp))
             data_ready.set()
+            if run is not None:
+                try:
+                    run.on_sample(data, stamp)
+                except Exception as e:
+                    print(f"[RUN] ERROR: could not add a sample to the run totals: {e}", flush=True)
     except Exception as e:
         print(f"[ROS] ERROR: exception in spin loop: {e}", flush=True)
     finally:
@@ -185,22 +191,24 @@ async def lifespan(app: FastAPI):
     app.state.ros_thread = threading.Thread(
         target=ros_spin_loop,
         args=(app.state.node, app.state.stop_evt, app.state.history, app.state.data_ready),
-        kwargs={"state": app.state, "topic": topic},
+        kwargs={"state": app.state, "topic": topic, "run": run_tracker},
         daemon=True
     )
     # start ROS thread
     app.state.ros_thread.start()
 
     app.state.broadcaster_task = asyncio.create_task(broadcaster(app))
+    app.state.bag_follow_task = asyncio.create_task(follow_bag_service())
     try:
         yield
     finally:
         app.state.stop_evt.set()
         app.state.ros_thread.join(timeout=5.0)
 
-        app.state.broadcaster_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await app.state.broadcaster_task
+        for task in (app.state.broadcaster_task, app.state.bag_follow_task):
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
         
         await tern_client.close()
 
@@ -245,6 +253,29 @@ async def forward_bag_request(method: str, path: str) -> Response:
         status_code=remote_response.status_code,
         media_type=content_type,
     )
+
+# The recording run, shared by every tab: follows the car's bag service, whoever pressed record.
+run_tracker = RunTracker()
+BAG_POLL_SEC = float(os.getenv("BAG_POLL_SEC", "2"))
+
+def _json_body(response: Response):
+    try:
+        return json.loads(response.body)
+    except (ValueError, TypeError):
+        return None
+
+async def check_bag_status():
+    try:
+        response = await forward_bag_request("GET", "/bag/status")
+    except Exception:
+        run_tracker.bag_unreachable()
+        return
+    run_tracker.observe_bag(response.status_code, _json_body(response))
+
+async def follow_bag_service():
+    while True:
+        await check_bag_status()
+        await asyncio.sleep(BAG_POLL_SEC)
 
 tern_lock = asyncio.Lock()
 
@@ -308,11 +339,27 @@ async def ask_tern_stream(data: dict):
 
 @app.post("/bag/start")
 async def bag_start():
-    return await forward_bag_request("POST", "/bag/start")
+    response = await forward_bag_request("POST", "/bag/start")
+    run_tracker.observe_bag(response.status_code, _json_body(response))
+    return response
 
 @app.post("/bag/stop")
 async def bag_stop():
-    return await forward_bag_request("POST", "/bag/stop")
+    response = await forward_bag_request("POST", "/bag/stop")
+    run_tracker.observe_bag(response.status_code, _json_body(response))
+    return response
+
+@app.get("/run")
+async def get_run():
+    """The recording run as this backend sees it: recording or not (from the car's bag
+    service), its totals so far, lap marks, and whether it joined mid-run (`partial`)."""
+    return sanitize_json(run_tracker.snapshot())
+
+@app.post("/run/lap")
+async def mark_lap():
+    if not run_tracker.lap():
+        raise HTTPException(status_code=409, detail="No run is recording")
+    return sanitize_json(run_tracker.snapshot())
 
 @app.get("/bag/status")
 async def bag_status():
