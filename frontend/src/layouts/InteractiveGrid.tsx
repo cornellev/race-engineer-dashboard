@@ -59,10 +59,12 @@ export default function InteractiveGrid({
   data,
   mode = "live",
   telemetryAvailable = true,
+  telemetryStatusLabel,
 }: {
   data: SocketData[];
   mode?: "live" | "replay";
   telemetryAvailable?: boolean;
+  telemetryStatusLabel?: string;
 }) {
   const [isChartPaused, setIsChartPaused] = useState(false);
   const [pausedHistory, setPausedHistory] = useState<SocketData[]>([]);
@@ -382,11 +384,33 @@ export default function InteractiveGrid({
 
       <DashboardCard
         className="min-h-42.5 lg:col-span-5 lg:row-start-1 lg:min-h-100"
-        title={`Run Summary${
-          mode === "live" && latest?.latency_ms != null
-            ? ` | Latency [${Math.round(latest.latency_ms)}ms]`
-            : ""
-        }`}
+        title="Run Summary"
+        headerRight={
+          telemetryStatusLabel ? (
+            <div className="flex items-center gap-2 text-xs text-white/55">
+              <span className="w-12 shrink-0 text-right tabular-nums">
+                {latest?.latency_ms != null
+                  ? `${Math.round(latest.latency_ms)}ms`
+                  : ""}
+              </span>
+              {mode === "live" ? (
+                <>
+                  <span aria-hidden="true" className="text-white/55">
+                    ·
+                  </span>
+                  <span
+                    role="status"
+                    className={
+                      telemetryAvailable ? "text-white/60" : "text-amber-300"
+                    }
+                  >
+                    {telemetryStatusLabel}
+                  </span>
+                </>
+              ) : null}
+            </div>
+          ) : null
+        }
       >
         <div className="flex h-full flex-col justify-between gap-4 lg:gap-2">
           <div className="grid grid-cols-2 gap-3">
@@ -490,14 +514,6 @@ export default function InteractiveGrid({
             <strong className="text-3xl leading-none font-semibold tabular-nums text-white sm:5xl 2xl:text-6xl">
               {runTimerLabel}
             </strong>
-
-            <p className="text-sm text-white/55">
-              {sourceClockReset
-                ? "Telemetry clock reset. Start a new run."
-                : mode === "live"
-                  ? "Run statistics only. Telemetry is not saved."
-                  : "Replay statistics"}
-            </p>
 
             <div className="flex items-center justify-between gap-3">
               {runSession.isRunning ? (

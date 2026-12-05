@@ -2,10 +2,12 @@ import type { ReactNode } from "react";
 
 export default function DashboardCard({
   title,
+  headerRight,
   className = "",
   children,
 }: {
   title?: string;
+  headerRight?: ReactNode;
   className?: string;
   children: ReactNode;
 }) {
@@ -18,6 +20,7 @@ export default function DashboardCard({
           <h2 className="text-sm font-semibold uppercase tracking-[0.26em] text-white/78">
             {title}
           </h2>
+          {headerRight}
         </div>
       ) : null}
       {children}
