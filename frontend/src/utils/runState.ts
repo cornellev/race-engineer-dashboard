@@ -13,7 +13,10 @@ export type ServerRun = {
   last_ts: number | null;
   distance_m: number;
   energy_kwh: number;
-  max_speed_mps: number;
+  /** false until two measured samples in a row: the total shows "--", not 0. */
+  has_distance: boolean;
+  has_energy: boolean;
+  max_speed_mps: number | null;
   laps: number[];
   bag_reachable: boolean;
 };

@@ -1,5 +1,41 @@
 # Frontend Design and Build
 
+## Live telemetry
+
+The browser still connects to `ws://127.0.0.1:8000/ws/stream`. The backend
+subscribes to Zenoh; the browser does not connect to the router directly.
+Configure the router using the backend's `ZENOH_CONNECT` setting.
+
+- `global_ts` is the car's monotonic clock in **microseconds**. Sensor `ts`
+  counters are also microseconds, may wrap through zero, and are not synchronized
+  across boards. Charts, timers, slopes, and energy calculations use the original
+  microsecond values. A car clock reset clears live chart history and ends an
+  active run.
+- `_t_publish_ns` is a Unix-epoch nanosecond timestamp used only for latency.
+  Negative latency indicates clock disagreement; it is not converted to an
+  absolute value. The backend's receive timestamp is not substituted for a
+  missing sensor timestamp.
+- The backend converts unavailable/non-finite readings to JSON `null`. The
+  frontend represents missing numbers as `NaN` internally, displays `--`, leaves
+  gaps in charts, and hides the gauge pointer or GPS marker when unavailable.
+  Valid zero readings remain zero. GPS speed and wheel-filtered speed remain
+  distinct. Brake pressure is displayed in **bar**, matching the current writer's
+  calibration convention; historical imports must use the same units.
+- The status banner distinguishes connection, waiting, receiving, and a stream
+  that has gone silent for five seconds. Last readings remain visible during an
+  outage. This is stream status: the car caches missing nodes, so receiving a
+  snapshot does not establish freshness of every sensor within it.
+- **Live: Start / Stop start and stop the car's bag service through the backend**
+  (EVIL's live run opens and closes with it). The run's totals, laps and
+  recording state come from the backend's `GET /run`, so every tab, a refresh
+  and a second laptop show the same run. **Replay: Start / Stop track run
+  statistics in the browser.** Either way, missing measurements and gaps longer
+  than five seconds are excluded from energy/distance integration. Existing CSV
+  and ROS `.db3` replay remains available.
+
+Run `bun test` for telemetry/connection regression tests and `bun run build`
+for TypeScript and production build checks.
+
 ## Getting Started
 
 This project uses **Bun** as a package manager and runtime.

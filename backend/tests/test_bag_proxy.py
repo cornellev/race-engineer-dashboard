@@ -2,14 +2,12 @@
 (tailscale-ros-telemetry api/server.py). BAG_SERVICE_URL points it elsewhere (mock-daq's bag
 service in the end-to-end stack); otherwise TAILSCALE_IP on ROSBAG_API_PORT (default 8080).
 
-main.py imports rclpy and rosbags at module level, so they are stubbed here: these tests
-need only fastapi + httpx, not a ROS install. The lifespan (ROS spin) is not started."""
+The lifespan (the Zenoh subscriber) is not started."""
 
 import http.server
 import json
 import sys
 import threading
-import types
 from pathlib import Path
 
 import pytest
@@ -17,18 +15,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
-def _stub_ros():
-    for name in ("rclpy", "rclpy.executors", "rclpy.node", "std_msgs", "std_msgs.msg", "subscriber",
-                 "rosbag_replay"):
-        sys.modules.setdefault(name, types.ModuleType(name))
-    sys.modules["rclpy.executors"].SingleThreadedExecutor = object
-    sys.modules["subscriber"].DataSubscriber = object
-    sys.modules["rosbag_replay"].parse_rosbag_to_csv_rows = lambda path: ([], [])
-
-
 @pytest.fixture
 def main_module():
-    _stub_ros()
     import main
     return main
 

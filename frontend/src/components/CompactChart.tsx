@@ -60,10 +60,12 @@ export default function CompactChart({
   testId?: string;
 }) {
   const latestPointOnly = data.map((value, index) =>
-    index === data.length - 1 ? value : null,
+    index === data.length - 1 && Number.isFinite(value) ? value : null,
   );
   const secondaryLatestPointOnly = secondarySeries?.data.map((value, index) =>
-    index === secondarySeries.data.length - 1 ? value : null,
+    index === secondarySeries.data.length - 1 && Number.isFinite(value)
+      ? value
+      : null,
   );
 
   const [selectedTimestamps, setSelectedTimestamps] = useState<number[]>([]);
@@ -83,26 +85,34 @@ export default function CompactChart({
   );
 
   const selectedPointSeries = data.map((value, index) =>
-    orderedSelectedIndexes.includes(index) ? value : null,
+    orderedSelectedIndexes.includes(index) && Number.isFinite(value)
+      ? value
+      : null,
   );
 
   const selectedSlopeSeries =
     orderedSelectedIndexes.length === 2
       ? data.map((value, index) =>
-          orderedSelectedIndexes.includes(index) ? value : null,
+          orderedSelectedIndexes.includes(index) && Number.isFinite(value)
+            ? value
+            : null,
         )
       : [];
 
   const secondarySelectedSlopeSeries =
     orderedSelectedIndexes.length === 2 && secondarySeries
       ? secondarySeries.data.map((value, index) =>
-          orderedSelectedIndexes.includes(index) ? value : null,
+          orderedSelectedIndexes.includes(index) && Number.isFinite(value)
+            ? value
+            : null,
         )
       : [];
 
   const secondarySelectedPointSeries = secondarySeries
     ? secondarySeries.data.map((value, index) =>
-        orderedSelectedIndexes.includes(index) ? value : null,
+        orderedSelectedIndexes.includes(index) && Number.isFinite(value)
+          ? value
+          : null,
       )
     : [];
 
@@ -283,7 +293,7 @@ export default function CompactChart({
         series={[
           {
             id: "primary-series",
-            data,
+            data: data.map((value) => (Number.isFinite(value) ? value : null)),
             color: accentColor,
             showMark: false,
             area: true,
@@ -331,7 +341,9 @@ export default function CompactChart({
             ? [
                 {
                   id: "secondary-series",
-                  data: secondarySeries.data,
+                  data: secondarySeries.data.map((value) =>
+                    Number.isFinite(value) ? value : null,
+                  ),
                   color: secondarySeries.accentColor,
                   showMark: false,
                   curve: "linear" as const,

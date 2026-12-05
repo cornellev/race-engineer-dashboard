@@ -15,7 +15,9 @@ import threading
 import time
 from typing import Any
 
-TIMESTAMP_UNITS_PER_SECOND = 1e6          # DAQ `ts` / `global_ts` are microseconds
+TIMESTAMP_UNITS_PER_SECOND = 1e6          # DAQ `global_ts` is microseconds on the car's clock
+# A longer gap between samples (an outage) adds no energy or distance, as in the frontend.
+MAX_TELEMETRY_GAP_US = 5 * TIMESTAMP_UNITS_PER_SECOND
 WGS84_A = 6378137.0
 WGS84_F = 1 / 298.257223563
 WGS84_E2 = WGS84_F * (2 - WGS84_F)
@@ -23,77 +25,37 @@ WGS84_E2 = WGS84_F * (2 - WGS84_F)
 MISSED_START_AFTER_SEC = 10.0
 
 
-def _value(v: Any) -> Any:
-    """JSON-ish value with NaN/inf as missing (the browser gets NaN as null)."""
-    if isinstance(v, float) and not math.isfinite(v):
-        return None
-    return v
-
-
-def _first(*values: Any) -> Any:
-    for v in values:
-        v = _value(v)
-        if v is not None:
-            return v
-    return None
-
-
-def _number(v: Any, fallback: float = 0.0) -> float:
-    v = _value(v)
-    if isinstance(v, bool):
-        return fallback
-    if isinstance(v, (int, float)):
-        return float(v)
-    if isinstance(v, str) and v.strip():
-        try:
-            n = float(v)
-        except ValueError:
-            return fallback
-        return n if math.isfinite(n) else fallback
-    return fallback
-
-
-def _timestamp(v: Any) -> float | None:
-    """Same scaling as the frontend's toTimestampMs."""
-    n = _number(v, math.nan)
-    if not math.isfinite(n) or n <= 0:
-        return None
-    if n > 10e12:
-        return n / 1e6
-    if n > 1e12:
-        return n / 1e3
-    return n
-
-
 def _dict(v: Any) -> dict:
     return v if isinstance(v, dict) else {}
 
 
-def read_sample(data: dict, stamp_ns: int | None) -> dict | None:
-    """The fields the run totals need, read the way the frontend's normalizeSocketData does."""
+def _number(v: Any) -> float:
+    """A finite JSON number, else NaN (unavailable), like the frontend's toNumber."""
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+        return float(v)
+    return math.nan
+
+
+def read_sample(data: dict) -> dict | None:
+    """The fields the run totals need, read the way the frontend's normalizeSocketData does.
+    A sample without `global_ts` is dropped, as the browser drops it."""
     root = _dict(data)
-    power, gps, location = _dict(root.get("power")), _dict(root.get("gps")), _dict(root.get("location"))
-    motor, steering, filtered = _dict(root.get("motor")), _dict(root.get("steering")), _dict(root.get("filtered"))
-    ts = next((t for t in (_timestamp(c) for c in (
-        root.get("global_ts"), root.get("ts"), gps.get("ts"), location.get("ts"), power.get("ts"),
-        motor.get("ts"), steering.get("ts"), filtered.get("ts"), stamp_ns)) if t is not None), None)
-    if ts is None:
+    power, gps, filtered = _dict(root.get("power")), _dict(root.get("gps")), _dict(root.get("filtered"))
+    ts = _number(root.get("global_ts"))
+    if not ts >= 0:
         return None
-    speed = _number(_first(filtered.get("speed"), gps.get("speed"), motor.get("velocity"),
-                           motor.get("speed"), root.get("speed")))
+    watts = _number(power.get("current")) * _number(power.get("voltage"))
     return {
         "ts": ts,
-        "power_kw": max(0.0, _number(power.get("current")) * _number(power.get("voltage")) / 1000),
-        "speed_mps": speed,
-        # Missing GPS is skipped. (The frontend fills in a fixed Ithaca point for its map, which
-        # would add a jump of hundreds of km to the distance.)
-        "lat": _number(_first(gps.get("lat"), location.get("lat")), math.nan),
-        "lon": _number(_first(gps.get("long"), location.get("long")), math.nan),
+        "power_kw": max(0.0, watts / 1000) if math.isfinite(watts) else math.nan,
+        "speed_mps": _number(filtered.get("speed")),
+        "lat": _number(gps.get("lat")),
+        "lon": _number(gps.get("long")),
     }
 
 
 def valid_gps(lat: float, lon: float) -> bool:
-    return math.isfinite(lat) and math.isfinite(lon) and lat != 0 and lon != 0
+    return math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180
 
 
 def _ecef(lat: float, lon: float) -> tuple[float, float, float]:
@@ -112,12 +74,15 @@ def local_tangent_distance_m(lat0: float, lon0: float, lat1: float, lon1: float)
 
 
 def energy_kwh_between(p0_kw: float, p1_kw: float, t0: float, t1: float) -> float:
-    hours = max(0.0, t1 - t0) / TIMESTAMP_UNITS_PER_SECOND / 3600
-    return (p0_kw + p1_kw) / 2 * hours if hours > 0 else 0.0
+    """Trapezoid between two samples; nothing across a missing reading or an outage."""
+    elapsed = t1 - t0
+    if not (math.isfinite(p0_kw) and math.isfinite(p1_kw)) or not 0 < elapsed <= MAX_TELEMETRY_GAP_US:
+        return 0.0
+    return (p0_kw + p1_kw) / 2 * (elapsed / TIMESTAMP_UNITS_PER_SECOND / 3600)
 
 
 class RunTracker:
-    """Thread-safe: samples arrive from the ROS thread, bag status from the event loop."""
+    """Thread-safe: samples arrive from the telemetry thread, bag status from the event loop."""
 
     def __init__(self, clock=time.monotonic, wall=time.time):
         self._lock = threading.Lock()
@@ -131,7 +96,9 @@ class RunTracker:
         self.recording, self.bag_id, self.partial = recording, bag_id, partial
         self.since = self._wall() if recording else None
         self.start_ts = self.last_ts = None
-        self.distance_m = self.energy_kwh = self.max_speed_mps = 0.0
+        self.distance_m = self.energy_kwh = 0.0
+        self.has_distance = self.has_energy = False      # "--" until something was measured
+        self.max_speed_mps: float | None = None
         self.laps: list[float] = []
         self._last_power = None
         self._last_lat = self._last_lon = None
@@ -143,8 +110,13 @@ class RunTracker:
         if s is not None:
             self.start_ts = self.last_ts = s["ts"]
             self._last_power = s["power_kw"]
+            self._take_speed(s["speed_mps"])
             if valid_gps(s["lat"], s["lon"]):
                 self._last_lat, self._last_lon = s["lat"], s["lon"]
+
+    def _take_speed(self, speed: float):
+        if math.isfinite(speed):
+            self.max_speed_mps = speed if self.max_speed_mps is None else max(speed, self.max_speed_mps)
 
     def observe_bag(self, status_code: int, body: Any) -> None:
         """A /bag/status (or start/stop) answer from the car's bag service."""
@@ -165,8 +137,8 @@ class RunTracker:
         with self._lock:
             self.bag_reachable = False
 
-    def on_sample(self, data: dict, stamp_ns: int | None) -> None:
-        s = read_sample(data, stamp_ns)
+    def on_sample(self, data: dict) -> None:
+        s = read_sample(data)
         if s is None:
             return
         with self._lock:
@@ -175,16 +147,31 @@ class RunTracker:
                 return
             if self.start_ts is None:                      # recording began before any sample
                 self.start_ts = s["ts"]
-            elif s["ts"] <= self.last_ts:
+            elif s["ts"] == self.last_ts:
                 return
-            elif self._last_power is not None:
+            elif s["ts"] < self.last_ts:
+                # The car rebooted and its clock restarted: carry on from here without joining
+                # across the reset (the browser clears its charts at the same point). The start
+                # and lap marks move to the new clock so the run timer keeps counting.
+                shift = self.last_ts - s["ts"]
+                self.start_ts -= shift
+                self.laps = [lap - shift for lap in self.laps]
+                self._last_power = self._last_lat = self._last_lon = None
+            elif (self._last_power is not None and math.isfinite(self._last_power)
+                  and math.isfinite(s["power_kw"]) and s["ts"] - self.last_ts <= MAX_TELEMETRY_GAP_US):
                 self.energy_kwh += energy_kwh_between(self._last_power, s["power_kw"], self.last_ts, s["ts"])
-            self.max_speed_mps = max(s["speed_mps"], self.max_speed_mps)
+                self.has_energy = True
+            if self.last_ts is not None and s["ts"] - self.last_ts > MAX_TELEMETRY_GAP_US:
+                self._last_lat = self._last_lon = None     # no distance across an outage
+            self._take_speed(s["speed_mps"])
             self._last_power = s["power_kw"]
             if valid_gps(s["lat"], s["lon"]):
                 if self._last_lat is not None:
                     self.distance_m += local_tangent_distance_m(self._last_lat, self._last_lon, s["lat"], s["lon"])
+                    self.has_distance = True
                 self._last_lat, self._last_lon = s["lat"], s["lon"]
+            else:
+                self._last_lat = self._last_lon = None
             self.last_ts = s["ts"]
 
     def lap(self) -> bool:
@@ -205,6 +192,8 @@ class RunTracker:
                 "last_ts": self.last_ts,
                 "distance_m": self.distance_m,
                 "energy_kwh": self.energy_kwh,
+                "has_distance": self.has_distance,
+                "has_energy": self.has_energy,
                 "max_speed_mps": self.max_speed_mps,
                 "laps": list(self.laps),
                 "bag_reachable": self.bag_reachable,

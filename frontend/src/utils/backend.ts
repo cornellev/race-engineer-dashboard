@@ -6,7 +6,7 @@ const configured = (import.meta.env.VITE_BACKEND_URL as string | undefined)?.tri
 export const BACKEND_URL: string =
   configured && configured.length > 0
     ? configured.replace(/\/+$/, "")
-    : `${window.location.protocol}//${window.location.hostname || "localhost"}:8000`;
+    : `${globalThis.location?.protocol ?? "http:"}//${globalThis.location?.hostname || "localhost"}:8000`;
 
 /** http(s)://host:port/path -> ws(s)://host:port/path */
 export function backendWsUrl(path: string): string {

@@ -3,6 +3,7 @@ import json
 import threading
 import contextlib
 import collections
+import logging
 import time
 import os
 import tempfile
@@ -10,8 +11,6 @@ from pathlib import Path
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Body, HTTPException, Response, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-import rclpy
-from rclpy.executors import SingleThreadedExecutor
 from subscriber import DataSubscriber
 from contextlib import asynccontextmanager
 import math
@@ -23,6 +22,7 @@ from rosbag_replay import parse_rosbag_to_csv_rows
 
 DEQUE_SIZE = 1000 # for snapshot
 SAMPLE_RATE_HZ = 40  # rate at which we send data to frontend
+logger = logging.getLogger("telemetry")
 
 def sanitize_json(x):
     if isinstance(x, float):
@@ -37,95 +37,36 @@ def sanitize_json(x):
         return [sanitize_json(v) for v in x]
     return x
 
-# After this long with no NEW message, rejoin DDS discovery (new participant). Found in the EVIL
-# end-to-end stack: when the Fast DDS discovery server restarts (the car rebooting), an already-
-# running subscriber is never matched to the car's new publisher, so the dashboard stays dark
-# until the backend is restarted. Rejoining is cheap when the car is simply off.
-REJOIN_AFTER_SEC = float(os.getenv("ROS_REJOIN_AFTER_SEC", "20"))
-
-
-def _rejoin(node: DataSubscriber, ex: SingleThreadedExecutor, topic: str):
-    """Tear down the DDS participant and build a new one (a fresh rclpy context)."""
-    ex.remove_node(node)
-    ex.shutdown(timeout_sec=1.0)
-    node.destroy_node()
-    rclpy.shutdown()
-    rclpy.init()
-    node = DataSubscriber(topic)
-    ex = SingleThreadedExecutor()
-    ex.add_node(node)
-    return node, ex
-
-
-def ros_spin_loop(node: DataSubscriber, stop_evt: threading.Event, history: collections.deque, data_ready: threading.Event,
-                  state=None, topic: str = "spi_data", run: RunTracker | None = None):
-    ex = SingleThreadedExecutor()
-    ex.add_node(node)
+def telemetry_loop(subscriber: DataSubscriber, stop_evt: threading.Event, history: collections.deque, data_ready: threading.Event,
+                   run: RunTracker | None = None):
+    # Zenoh invokes callbacks on its own threads. Sample the latest snapshot at
+    # the dashboard rate rather than queueing every publication from the car.
     last_stamp = None
     last_data_time = time.monotonic()
-    last_new_time = time.monotonic()      # last NEW message (get_latest keeps returning the old one)
-    rejoins = 0
-    last_append_time = 0.0
     sample_interval = 1.0 / SAMPLE_RATE_HZ
     DATA_TIMEOUT_SEC = 5.0
     warned = False
-    try:
-        i = 0
-        while rclpy.ok() and not stop_evt.is_set():
+    while not stop_evt.wait(sample_interval):
+        data, stamp = subscriber.get_latest()
+        now = time.monotonic()
+        if data is None or stamp is None or stamp == last_stamp:
+            if not warned and now - last_data_time > DATA_TIMEOUT_SEC:
+                logger.warning("No Zenoh telemetry received for >%ss", DATA_TIMEOUT_SEC)
+                warned = True
+            continue
+
+        last_stamp = stamp
+        last_data_time = now
+        warned = False
+        history.append((data, stamp))
+        data_ready.set()
+        if run is not None:
             try:
-                ex.spin_once(timeout_sec=0.1)
-            except Exception as e:
-                print(f"[ROS] ERROR: exception during spin: {e}", flush=True)
-            i += 1
-            if i % 50 == 0:
-                print("[ROS] spinning...")
+                run.on_sample(data)
+            except Exception:
+                logger.exception("Could not add a sample to the run totals")
 
-            if REJOIN_AFTER_SEC > 0 and time.monotonic() - last_new_time > REJOIN_AFTER_SEC:
-                node, ex = _rejoin(node, ex, topic)
-                if state is not None:
-                    state.node = node                 # lifespan's shutdown destroys the current one
-                last_new_time = time.monotonic()
-                rejoins += 1
-                if rejoins == 1 or rejoins % 30 == 0:
-                    print(f"[ROS] no new data for {REJOIN_AFTER_SEC:.0f}s: rejoined DDS discovery ({rejoins} times)",
-                          flush=True)
-                continue
-
-            data, stamp = node.get_latest()
-            if data is None or stamp is None:
-                if not warned and time.monotonic() - last_data_time > DATA_TIMEOUT_SEC:
-                    print(f"[ROS] WARN: no data received for >{DATA_TIMEOUT_SEC}s", flush=True)
-                    warned = True
-                continue
-
-            last_data_time = time.monotonic()
-            warned = False
-
-            if last_stamp is not None and stamp <= last_stamp:
-                continue
-            last_stamp = stamp
-            last_new_time = time.monotonic()
-
-            # Rate limit: only append/broadcast at SAMPLE_RATE_HZ
-            now = time.monotonic()
-            if now - last_append_time < sample_interval:
-                continue
-            last_append_time = now
-
-            history.append((data, stamp))
-            data_ready.set()
-            if run is not None:
-                try:
-                    run.on_sample(data, stamp)
-                except Exception as e:
-                    print(f"[RUN] ERROR: could not add a sample to the run totals: {e}", flush=True)
-    except Exception as e:
-        print(f"[ROS] ERROR: exception in spin loop: {e}", flush=True)
-    finally:
-        ex.remove_node(node)
-        print("[ROS] spin loop exited", flush=True)
-
-# broadcasts new messages to all clients without re-collecting ROS message per client
+# broadcasts new messages to all clients without re-collecting telemetry per client
 # use a single producer to wait for next snapshot and then broadcast to all active sockets
 async def broadcaster(app: FastAPI):
     seq = 0
@@ -139,11 +80,11 @@ async def broadcaster(app: FastAPI):
         data, stamp = app.state.history[-1]
 
         # only send new data
-        if last_stamp is not None and stamp <= last_stamp:
+        if stamp == last_stamp:
             continue
         last_stamp = stamp
         
-        # also send ROS timestamp for debugging purposes
+        # Preserve the backend receive timestamp for debugging purposes.
         payload = {"seq": seq, "data": data, "stamp_ns": stamp}
         payload = sanitize_json(payload)
         seq += 1
@@ -162,24 +103,9 @@ async def broadcaster(app: FastAPI):
         for ws in dead:
             app.state.clients.discard(ws)
 
-# need to run ROS and FastAPI concurrently; ROS doesn't block FastAPI's event loop               
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    try:
-        rclpy.init()
-        print("[ROS] rclpy initialized", flush=True)
-    except Exception as e:
-        print(f"[ROS] ERROR: failed to initialize rclpy: {e}", flush=True)
-        raise
-
-    topic = "spi_data"
-    try:
-        app.state.node = DataSubscriber(topic)
-    except Exception as e:
-        print(f"[ROS] ERROR: failed to create subscriber for '{topic}': {e}", flush=True)
-        raise
-
-    # create stop signal before starting ROS thread
+    app.state.subscriber = await asyncio.to_thread(DataSubscriber)
     app.state.stop_evt = threading.Event()
 
     app.state.clients = set()
@@ -188,14 +114,13 @@ async def lifespan(app: FastAPI):
     app.state.history = collections.deque(maxlen=DEQUE_SIZE)
     app.state.data_ready = threading.Event()
 
-    app.state.ros_thread = threading.Thread(
-        target=ros_spin_loop,
-        args=(app.state.node, app.state.stop_evt, app.state.history, app.state.data_ready),
-        kwargs={"state": app.state, "topic": topic, "run": run_tracker},
+    app.state.telemetry_thread = threading.Thread(
+        target=telemetry_loop,
+        args=(app.state.subscriber, app.state.stop_evt, app.state.history, app.state.data_ready),
+        kwargs={"run": run_tracker},
         daemon=True
     )
-    # start ROS thread
-    app.state.ros_thread.start()
+    app.state.telemetry_thread.start()
 
     app.state.broadcaster_task = asyncio.create_task(broadcaster(app))
     app.state.bag_follow_task = asyncio.create_task(follow_bag_service())
@@ -203,17 +128,17 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         app.state.stop_evt.set()
-        app.state.ros_thread.join(timeout=5.0)
+        await asyncio.to_thread(app.state.telemetry_thread.join, 5.0)
 
         for task in (app.state.broadcaster_task, app.state.bag_follow_task):
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         
-        await tern_client.close()
-
-        app.state.node.destroy_node()
-        rclpy.shutdown()
+        try:
+            await tern_client.close()
+        finally:
+            await asyncio.to_thread(app.state.subscriber.close)
 
 app = FastAPI(lifespan=lifespan)
 
@@ -417,9 +342,10 @@ async def websocket_stream(websocket: WebSocket):
     app.state.clients.add(websocket)
     
     try:
-        # keep socket alive; data is pushed from broadcaster
+        # The broadcaster sends data; receive here to observe client disconnects
+        # so Uvicorn can shut down without waiting on abandoned socket tasks.
         while True:
-            await asyncio.sleep(60)
+            await websocket.receive_text()
     except WebSocketDisconnect:
         pass
     finally: 

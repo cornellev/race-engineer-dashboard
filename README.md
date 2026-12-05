@@ -91,17 +91,17 @@ Live telemetry and analysis for the car: sensor streams (with filtering), derive
 
 ---
 
-## ROS Subscriber Data
+## Live Telemetry (Zenoh)
 
-For the ROS2 subscriber, first get the ROS2 publisher IP address from:
+The backend subscribes to the car's Zenoh router on TCP port 7447 (key `spi_data`).
+Get the publisher's Tailscale IP from:
 
 ```sh
 ssh cev@<daq tailscale ip> "docker exec ts-authkey-container tailscale ip" | head -n1
 ```
 
-Make sure this matches the ip in the `docker-compose.yml` file.
-
-We set it manually, not via env var, because the publisher IP should not change.
+Compose connects to `tcp/$TAILSCALE_IP:7447`; set `ZENOH_CONNECT` to use another
+router. See `backend/README.md` for the telemetry contract.
 
 ## Tern Integration
 
@@ -119,7 +119,7 @@ As mentioned above, there are two modes for requesting responses on the sidebar.
 ## Replay Mode
 
 The frontend includes a dedicated **Replay** page alongside the live **Data** view.
-Use it to inspect telemetry exports without needing a live ROS2 stream.
+Use it to inspect telemetry exports without needing a live stream.
 
 ### Current capabilities
 
@@ -165,7 +165,7 @@ skipped during import.
 ## System Overview
 
 ```
-ROS2 Sensors → Backend (Python + ROS2) → WebSocket Stream → Frontend (React + TypeScript + Bun)
+Car (Zenoh `spi_data`) → Backend (Python + Zenoh) → WebSocket Stream → Frontend (React + TypeScript + Bun)
                                           ↓
                                   Tern (via POST /tern)
 

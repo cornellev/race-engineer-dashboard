@@ -3,7 +3,7 @@ import { useGaugeState } from "@mui/x-charts/Gauge";
 export default function GaugePointer() {
   const { valueAngle, outerRadius, cx, cy } = useGaugeState();
 
-  if (valueAngle === null) {
+  if (valueAngle === null || !Number.isFinite(valueAngle)) {
     return null;
   }
 

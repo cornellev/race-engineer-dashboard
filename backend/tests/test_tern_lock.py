@@ -5,9 +5,7 @@ endpoints answering 409 until the backend restarted.
 
 uvicorn speaks ASGI spec 2.3, where Starlette listens for the disconnect next to the stream
 and cancels the stream when it comes, possibly before the body generator ever started (so
-the generator's own `finally` never ran: the leak). Spec 2.4 servers find out on send instead.
-
-main.py imports rclpy at module level, so ROS is stubbed (as in test_bag_proxy.py)."""
+the generator's own `finally` never ran: the leak). Spec 2.4 servers find out on send instead."""
 
 import asyncio
 import json
@@ -17,14 +15,12 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from test_bag_proxy import _stub_ros  # noqa: E402
 
 BODY = json.dumps({"question": "laps?"}).encode()
 
 
 @pytest.fixture
 def main_module():
-    _stub_ros()
     import main
     main.tern_lock = asyncio.Lock()        # fresh per test: a leak must not spill into the next one
     return main

@@ -1,75 +1,100 @@
-import rclpy
-from rclpy.node import Node
-from std_msgs.msg import String
+"""Receive the car's shared-memory JSON snapshots over Zenoh."""
+
 import json
-from rclpy.qos import QoSProfile
+import logging
+import os
+import signal
 import threading
+import time
 
-class DataSubscriber(Node):
-    def __init__(self, topic):
-        super().__init__('data_subscriber')
-        
-        self.get_logger().info(f'Subscribing to ROS topic: {topic}')
+import zenoh
 
-        self._latest_raw = None          # latest raw JSON string
-        self._latest_data = None         # latest decoded dict
+
+logger = logging.getLogger("telemetry.subscriber")
+
+
+def client_config():
+    """Use the same explicit router connection as car/telem/zenoh-telemetry."""
+    endpoints = [
+        endpoint.strip()
+        for endpoint in os.getenv("ZENOH_CONNECT", "tcp/127.0.0.1:7447").split(",")
+        if endpoint.strip()
+    ]
+    if not endpoints:
+        raise ValueError("ZENOH_CONNECT must contain at least one Zenoh endpoint")
+    return zenoh.Config.from_json5(json.dumps({
+        "mode": "client",
+        "connect": {"endpoints": endpoints, "timeout_ms": 10000},
+        "scouting": {"multicast": {"enabled": False}},
+    }))
+
+
+class DataSubscriber:
+    def __init__(self, key="spi_data"):
+        self._latest_data = None
         self._latest_stamp_ns = None
-        self._lock = threading.Lock() # lock for thread-safe access to latest data
-        self.running = True
+        self._lock = threading.Lock()
+        self._closed = False
 
-        qos = QoSProfile(depth=1)  # keep only the newest message
-        
-        self.subscription = self.create_subscription(
-            String,
-            topic,
-            self.listener_callback,
-            qos
-        )
-        self.subscription  # prevent unused variable warning
-
-    def listener_callback(self, msg: String):
-        
+        self.session = zenoh.open(client_config())
         try:
-            print(msg)
-            data = json.loads(msg.data)
-        except json.JSONDecodeError as e:
-            self._latest_data = None
-            self.get_logger().error(f"Failed to decode message: {msg.data}, error: {e}")
+            self.subscription = self.session.declare_subscriber(
+                key, self.listener_callback
+            )
+        except Exception:
+            self.session.close()
+            raise
+        logger.info("Subscribed to Zenoh key: %s", key)
+
+    def listener_callback(self, sample):
+        if sample.kind != zenoh.SampleKind.PUT:
             return
-        except Exception as e:
-            self._latest_data = None
-            self.get_logger().error(f"Unexpected error in callback: {e}")
+        try:
+            data = json.loads(sample.payload.to_string())
+        except ValueError:  # Invalid UTF-8 or JSON; retain the last good snapshot.
+            logger.warning("Failed to decode telemetry message")
+            return
+        if not isinstance(data, dict):
+            logger.warning("Telemetry message must be a JSON object")
             return
 
         with self._lock:
             self._latest_data = data
-            self._latest_raw = msg.data
-            self._latest_stamp_ns = self.get_clock().now().nanoseconds
+            # Keep the existing WebSocket receive timestamp in Unix nanoseconds.
+            self._latest_stamp_ns = time.time_ns()
+        logger.debug("Received telemetry: %s", data)
 
-        self.get_logger().info(f"Received data: {self._latest_data}")
-
-    # Returns (data_dict_or_None, recv_time_ns_or_None)
     def get_latest(self):
-        with self._lock: 
+        """Return (latest snapshot, receive timestamp) atomically."""
+        with self._lock:
             return self._latest_data, self._latest_stamp_ns
-    
-    def destroy_node(self):
-        super().destroy_node()
 
-# use to test
-def main(args=None):
-    rclpy.init(args=args)
-    node = DataSubscriber("spi_data")
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.subscription.undeclare()
+        finally:
+            self.session.close()
+
+
+def main():
+    logging.basicConfig(level=logging.DEBUG, format="[%(name)s] %(message)s")
+    stop = threading.Event()
+    previous_handlers = {}
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        previous_handlers[sig] = signal.signal(sig, lambda *_: stop.set())
     try:
-        while rclpy.ok(): 
-            rclpy.spin_once(node, timeout_sec=0.075) #time between ros2 spin calls; adjust
-            data, stamp = node.get_latest()
-            # if data is not None:
-            #     print("Latest:", data, "stamp_ns:", stamp)
-            #     break
+        subscriber = DataSubscriber()
+        try:
+            stop.wait()
+        finally:
+            subscriber.close()
     finally:
-        node.destroy_node()
-        rclpy.shutdown()
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()

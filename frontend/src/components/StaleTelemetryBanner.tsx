@@ -3,7 +3,7 @@ import socket from "../utils/Socket";
 
 const STALE_AFTER_MS = 5000;
 
-/** When live data stops (car off, link down, discovery lost), the dashboard keeps showing the
+/** When live data stops (car off, link down, Zenoh router unreachable), the dashboard keeps showing the
  * last values; this says so, so nobody reads a frozen speed as live. Hidden before the first
  * message (the empty-state cards cover that) and while data is flowing. */
 export default function StaleTelemetryBanner() {
