@@ -1,10 +1,10 @@
+import { BACKEND_URL } from "../utils/backend";
 import { useEffect, useMemo, useState } from "react";
 import type { ChangeEvent } from "react";
 import InteractiveGrid from "../layouts/InteractiveGrid";
 import type { SocketData } from "../utils/Socket";
+import { isValidGpsCoordinate } from "../utils/telemetry";
 
-const DEFAULT_LATITUDE = 42.44666485723302;
-const DEFAULT_LONGITUDE = -76.4608710371343;
 const PLAYBACK_SPEEDS = [0.5, 1, 2, 4, 10, 20, 50, 100];
 const BASE_PLAYBACK_INTERVAL_MS = 100;
 const MPH_PER_MPS = 2.23694;
@@ -126,7 +126,9 @@ export default function Replay() {
           setReplayData([]);
           setFrameIndex(0);
           setFileName(file.name);
-          setStatusMessage("No replayable telemetry messages were found in that ROS bag.");
+          setStatusMessage(
+            "No replayable telemetry messages were found in that ROS bag.",
+          );
           return;
         }
 
@@ -294,9 +296,13 @@ function parseReplayCsv(source: string): ParsedReplayResult {
 
   const warnings: string[] = [];
 
-  if (normalizedRows.some((row) => row.gps.lat === DEFAULT_LATITUDE)) {
+  if (
+    normalizedRows.some(
+      (row) => !isValidGpsCoordinate(row.gps.lat, row.gps.long),
+    )
+  ) {
     warnings.push(
-      "Some GPS fields were missing, so default coordinates were used.",
+      "Some GPS readings are unavailable; those samples have no map position.",
     );
   }
 
@@ -309,7 +315,7 @@ function parseReplayCsv(source: string): ParsedReplayResult {
 async function parseReplayRosbag(file: File): Promise<ParsedReplayResult> {
   const fileBytes = await file.arrayBuffer();
 
-  const response = await fetch("http://localhost:8000/replay/rosbag", {
+  const response = await fetch(`${BACKEND_URL}/replay/rosbag`, {
     method: "POST",
     headers: {
       "Content-Type": "application/octet-stream",
@@ -334,9 +340,9 @@ async function parseReplayRosbag(file: File): Promise<ParsedReplayResult> {
 
   const warnings = [...(payload.warnings ?? [])];
 
-  if (rows.some((row) => row.gps.lat === DEFAULT_LATITUDE)) {
+  if (rows.some((row) => !isValidGpsCoordinate(row.gps.lat, row.gps.long))) {
     warnings.push(
-      "Some GPS fields were missing, so default coordinates were used.",
+      "Some GPS readings are unavailable; those samples have no map position.",
     );
   }
 
@@ -495,16 +501,14 @@ function mapCsvRowToSocketData(row: CsvRow, index: number): SocketData {
     },
     gps: {
       ts: getTimestamp(normalizedRow, index, ["gpsts", "locationts"], globalTs),
-      lat: getNumber(
-        normalizedRow,
-        ["gpslat", "lat", "latitude"],
-        DEFAULT_LATITUDE,
-      ),
-      long: getNumber(
-        normalizedRow,
-        ["gpslong", "long", "lng", "lon", "longitude"],
-        DEFAULT_LONGITUDE,
-      ),
+      lat: getNumber(normalizedRow, ["gpslat", "lat", "latitude"]),
+      long: getNumber(normalizedRow, [
+        "gpslong",
+        "long",
+        "lng",
+        "lon",
+        "longitude",
+      ]),
       heading: getNumber(normalizedRow, ["gpsheading", "heading"]),
       speed: gpsSpeed,
     },
@@ -529,10 +533,13 @@ function mapRosbagRowToSocketData(
   row: Record<string, unknown>,
   index: number,
 ): SocketData {
-  const csvLikeRow = Object.entries(row).reduce<CsvRow>((record, [key, value]) => {
-    record[key] = value == null ? "" : String(value);
-    return record;
-  }, {});
+  const csvLikeRow = Object.entries(row).reduce<CsvRow>(
+    (record, [key, value]) => {
+      record[key] = value == null ? "" : String(value);
+      return record;
+    },
+    {},
+  );
 
   return mapCsvRowToSocketData(csvLikeRow, index);
 }
@@ -544,7 +551,7 @@ function normalizeHeader(value: string): string {
 function getNumber(
   row: Record<string, string>,
   aliases: string[],
-  fallback = 0,
+  fallback = Number.NaN,
 ): number {
   for (const alias of aliases) {
     const value = row[alias];
@@ -587,7 +594,7 @@ function getNullableNumber(
 function getSpeedMetersPerSecond(
   row: Record<string, string>,
   aliases: string[],
-  fallback = 0,
+  fallback = Number.NaN,
 ): number {
   for (const alias of aliases) {
     const value = row[alias];

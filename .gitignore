@@ -8,4 +8,7 @@ frontend/data/*
 .envrc
 .DS_Store
 backend/__pycache__
+__pycache__/
+.pytest_cache/
+frontend/dist/
 .codex

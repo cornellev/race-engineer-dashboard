@@ -1,6 +1,7 @@
 import type { SocketData } from "./Socket";
 
 export const TIMESTAMP_UNITS_PER_SECOND = 1e6;
+export const MAX_TELEMETRY_GAP_US = 5 * TIMESTAMP_UNITS_PER_SECOND;
 const HOURS_PER_SECOND = 1 / 3600;
 const METERS_PER_MILE = 1609.344;
 const WGS84_SEMI_MAJOR_AXIS = 6378137;
@@ -14,7 +15,11 @@ export function calculatePowerKilowatts(sample: SocketData): number {
 export function calculateEfficiency(sample: SocketData): number | null {
   const powerKw = calculatePowerKilowatts(sample);
 
-  if (powerKw <= 0) {
+  if (
+    !Number.isFinite(powerKw) ||
+    powerKw <= 0 ||
+    !Number.isFinite(sample.filtered.speed)
+  ) {
     return null;
   }
 
@@ -60,10 +65,19 @@ export function calculateEnergyKilowattHoursBetween(
   previousTimestamp: number,
   currentTimestamp: number,
 ): number {
+  const elapsed = currentTimestamp - previousTimestamp;
+  // Missing measurements and stream outages must not poison totals or imply
+  // that the last power reading held throughout an unobserved interval.
+  if (
+    ![previousPowerKilowatts, currentPowerKilowatts, elapsed].every(
+      Number.isFinite,
+    ) ||
+    elapsed <= 0 ||
+    elapsed > MAX_TELEMETRY_GAP_US
+  )
+    return 0;
   const elapsedHours =
-    (Math.max(0, currentTimestamp - previousTimestamp) /
-      TIMESTAMP_UNITS_PER_SECOND) *
-    HOURS_PER_SECOND;
+    (elapsed / TIMESTAMP_UNITS_PER_SECOND) * HOURS_PER_SECOND;
 
   if (elapsedHours <= 0) {
     return 0;
@@ -129,8 +143,10 @@ export function isValidGpsCoordinate(
   return (
     Number.isFinite(latitude) &&
     Number.isFinite(longitude) &&
-    latitude !== 0 &&
-    longitude !== 0
+    latitude >= -90 &&
+    latitude <= 90 &&
+    longitude >= -180 &&
+    longitude <= 180
   );
 }
 
@@ -179,7 +195,7 @@ export function formatValue(value: number, decimals: number): string {
 
 export function formatEfficiency(value: number | null): string {
   if (value === null || !Number.isFinite(value)) {
-    return "0.00 mi/kWh";
+    return "--";
   }
 
   return `${value.toFixed(2)} mi/kWh`;

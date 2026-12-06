@@ -4,7 +4,7 @@ import Replay from "./pages/Replay";
 import SideBar from "./components/SideBar";
 
 import socket from "./utils/Socket";
-import type { SocketData } from "./utils/Socket";
+import type { SocketData, TelemetryStatus } from "./utils/Socket";
 
 import { useState, useEffect } from "react";
 
@@ -40,15 +40,22 @@ function App() {
   const [sideBar, setSideBar] = useState(false);
   const [activePage, setActivePage] = useState<AppPage>("live");
   const [data, setData] = useState<SocketData[]>(() => socket.getData());
+  const [status, setStatus] = useState<TelemetryStatus>(() =>
+    socket.getStatus(),
+  );
 
   useEffect(() => {
-    socket.connect();
-
     const unsubscribe = socket.subscribe(() => {
       setData([...socket.getData()]);
     });
+    const unsubscribeStatus = socket.subscribeStatus(setStatus);
+    socket.connect();
 
-    return () => unsubscribe();
+    return () => {
+      unsubscribe();
+      unsubscribeStatus();
+      socket.disconnect();
+    };
   }, []);
 
   return (
@@ -65,7 +72,11 @@ function App() {
       <main
         className={`${sideBar ? "xl:w-[80%]" : "w-screen"} h-fit transition-all duration-300 ease-in-out m-0 p-0`}
       >
-        {activePage === "live" ? <Data data={data} /> : <Replay />}
+        {activePage === "live" ? (
+          <Data data={data} status={status} />
+        ) : (
+          <Replay />
+        )}
       </main>
     </ThemeProvider>
   );
