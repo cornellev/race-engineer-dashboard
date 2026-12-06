@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { GaugeContainer, GaugeReferenceArc } from "@mui/x-charts/Gauge";
 import MapComponent from "../components/MapComponent";
 import DashboardCard from "../components/DashboardCard";
@@ -68,6 +68,24 @@ export default function InteractiveGrid({
 }) {
   const [isChartPaused, setIsChartPaused] = useState(false);
   const [pausedHistory, setPausedHistory] = useState<SocketData[]>([]);
+  const [isRunControlPending, setIsRunControlPending] = useState(false);
+  const [runControlMessage, setRunControlMessage] = useState("");
+  const [isRunControlMessageVisible, setIsRunControlMessageVisible] =
+    useState(false);
+  const runControlRequestInFlight = useRef(false);
+  const lastRunControlClickAt = useRef<number | null>(null);
+  const runControlMessageTimeout = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+
+  useEffect(
+    () => () => {
+      if (runControlMessageTimeout.current !== null) {
+        clearTimeout(runControlMessageTimeout.current);
+      }
+    },
+    [],
+  );
 
   const history = useMemo(() => {
     if (isChartPaused) return pausedHistory;
@@ -151,7 +169,39 @@ export default function InteractiveGrid({
   );
 
   useEffect(() => {
-    if (!runSession.isRunning || runSession.lastProcessedTimestamp === null) {
+    if (!runSession.isRunning) return;
+
+    if (runSession.lastProcessedTimestamp === null) {
+      const startingSample = data[data.length - 1];
+      if (!startingSample) return;
+
+      setRunSession((previous) => {
+        if (!previous.isRunning || previous.lastProcessedTimestamp !== null) {
+          return previous;
+        }
+
+        const startingEfficiency = calculateEfficiency(startingSample);
+        const startingLatitude = startingSample.gps.lat;
+        const startingLongitude = startingSample.gps.long;
+        const hasValidStartingGps = isValidGpsCoordinate(
+          startingLatitude,
+          startingLongitude,
+        );
+
+        return {
+          ...previous,
+          startTimestamp: previous.startTimestamp ?? startingSample.global_ts,
+          average: startingEfficiency,
+          sampleCount: startingEfficiency === null ? 0 : 1,
+          lastProcessedTimestamp: startingSample.global_ts,
+          lastGpsLatitude: hasValidStartingGps ? startingLatitude : null,
+          lastGpsLongitude: hasValidStartingGps ? startingLongitude : null,
+          lastPowerKilowatts: calculatePowerKilowatts(startingSample),
+          lastSpeed: Number.isFinite(startingSample.filtered.speed)
+            ? startingSample.filtered.speed
+            : null,
+        };
+      });
       return;
     }
 
@@ -278,40 +328,90 @@ export default function InteractiveGrid({
     });
   }, [data, runSession.isRunning, runSession.lastProcessedTimestamp]);
 
-  const toggleRunTracking = () => {
+  const showRunControlMessage = (message: string) => {
+    if (runControlMessageTimeout.current !== null) {
+      clearTimeout(runControlMessageTimeout.current);
+    }
+
+    setRunControlMessage(message);
+    setIsRunControlMessageVisible(true);
+    runControlMessageTimeout.current = setTimeout(() => {
+      setIsRunControlMessageVisible(false);
+    }, 2500);
+  };
+
+  const toggleRunTracking = async () => {
+    const now = Date.now();
     if (
-      !runSession.isRunning &&
-      (latestTimestamp === null || !telemetryAvailable)
-    )
+      lastRunControlClickAt.current !== null &&
+      now - lastRunControlClickAt.current < 2000
+    ) {
+      showRunControlMessage("Stop spamming the fucking button");
       return;
-    setRunSession((previous) => {
-      if (previous.isRunning) return { ...previous, isRunning: false };
-      const startingLatitude = latest?.gps.lat ?? Number.NaN;
-      const startingLongitude = latest?.gps.long ?? Number.NaN;
-      const hasValidStartingGps = isValidGpsCoordinate(
-        startingLatitude,
-        startingLongitude,
+    }
+    if (runControlRequestInFlight.current) {
+      showRunControlMessage("Run control request is still in progress");
+      return;
+    }
+
+    lastRunControlClickAt.current = now;
+    const shouldStop = runSession.isRunning;
+
+    runControlRequestInFlight.current = true;
+    setIsRunControlPending(true);
+
+    try {
+      const action = shouldStop ? "stop" : "start";
+      const response = await fetch(`http://localhost:8000/bag/${action}`, {
+        method: "POST",
+      });
+
+      if (!response.ok) {
+        throw new Error(
+          `Bag ${action} request failed with status ${response.status}.`,
+        );
+      }
+
+      if (shouldStop) {
+        setRunSession((previous) => ({ ...previous, isRunning: false }));
+      } else {
+        const startingLatitude = latest?.gps.lat ?? Number.NaN;
+        const startingLongitude = latest?.gps.long ?? Number.NaN;
+        const hasValidStartingGps = isValidGpsCoordinate(
+          startingLatitude,
+          startingLongitude,
+        );
+        setRunSession({
+          startTimestamp: latestTimestamp,
+          isRunning: true,
+          average: instantEfficiency,
+          sampleCount: instantEfficiency === null ? 0 : 1,
+          lastProcessedTimestamp: latestTimestamp,
+          distanceMeters: 0,
+          energyKilowattHours: 0,
+          hasDistanceData: false,
+          hasEnergyData: false,
+          lastGpsLatitude: hasValidStartingGps ? startingLatitude : null,
+          lastGpsLongitude: hasValidStartingGps ? startingLongitude : null,
+          lastPowerKilowatts: latestPowerKw,
+          lastSpeed:
+            latest && Number.isFinite(latest.filtered.speed)
+              ? latest.filtered.speed
+              : null,
+          lapTimes: [],
+        });
+      }
+    } catch (error) {
+      console.error("Failed to toggle run tracking:", error);
+      showRunControlMessage(
+        error instanceof Error
+          ? error.message
+          : "Failed to toggle run tracking.",
       );
-      return {
-        startTimestamp: latestTimestamp,
-        isRunning: true,
-        average: instantEfficiency,
-        sampleCount: instantEfficiency === null ? 0 : 1,
-        lastProcessedTimestamp: latestTimestamp,
-        distanceMeters: 0,
-        energyKilowattHours: 0,
-        hasDistanceData: false,
-        hasEnergyData: false,
-        lastGpsLatitude: hasValidStartingGps ? startingLatitude : null,
-        lastGpsLongitude: hasValidStartingGps ? startingLongitude : null,
-        lastPowerKilowatts: latestPowerKw,
-        lastSpeed:
-          latest && Number.isFinite(latest.filtered.speed)
-            ? latest.filtered.speed
-            : null,
-        lapTimes: [],
-      };
-    });
+    } finally {
+      runControlRequestInFlight.current = false;
+      setIsRunControlPending(false);
+    }
   };
 
   const handleLap = () => {
@@ -515,6 +615,15 @@ export default function InteractiveGrid({
               {runTimerLabel}
             </strong>
 
+            <p
+              role="status"
+              className={`min-w-0 flex-1 px-2 text-center text-xs leading-tight text-white/55 transition-opacity duration-500 ${
+                isRunControlMessageVisible ? "opacity-100" : "opacity-0"
+              }`}
+            >
+              {runControlMessage}
+            </p>
+
             <div className="flex items-center justify-between gap-3">
               {runSession.isRunning ? (
                 <button
@@ -530,15 +639,10 @@ export default function InteractiveGrid({
                 type="button"
                 className="rounded-full border px-3 py-1.5 text-xs font-semibold uppercase tracking-[0.18em] transition focus:outline-0"
                 style={{
-                  backgroundColor: "#242424",
-                  opacity:
-                    !runSession.isRunning && !telemetryAvailable ? 0.5 : 1,
+                  opacity: isRunControlPending ? 0.5 : 1,
                 }}
                 onClick={toggleRunTracking}
-                disabled={
-                  !runSession.isRunning &&
-                  (latestTimestamp === null || !telemetryAvailable)
-                }
+                aria-busy={isRunControlPending}
               >
                 {runSession.isRunning ? "Stop" : "Start"}
               </button>
